@@ -2,8 +2,8 @@ package com.efwiz.xhaptics
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.HapticGenerator
 import android.media.MediaPlayer
+import android.media.audiofx.HapticGenerator
 import android.net.Uri
 import android.os.Build
 
