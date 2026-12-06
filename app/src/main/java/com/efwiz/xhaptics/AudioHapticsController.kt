@@ -273,6 +273,7 @@ class AudioHapticsController(
         rising && level > 0.28f -> HapticEventTypes.GESTURE_THRESHOLD_ACTIVATE
         rising -> HapticEventTypes.GESTURE_START
         falling && bass > 0.52f -> HapticEventTypes.TOGGLE_OFF
+        falling && treble > 0.72f -> HapticEventTypes.REJECT
         falling && treble > 0.48f -> HapticEventTypes.KEYBOARD_RELEASE
         falling && mid > 0.42f -> HapticEventTypes.GESTURE_THRESHOLD_DEACTIVATE
         falling -> HapticEventTypes.GESTURE_END
