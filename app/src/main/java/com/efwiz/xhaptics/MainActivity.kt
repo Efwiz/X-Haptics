@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -84,6 +85,20 @@ private fun XHapticsApp() {
         playing = true
     }
 
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val uri = pendingUri
+        if (uri != null) {
+            if (granted) startTrack(uri, true)
+            else {
+                startTrack(uri, false)
+                status = "Аудио играет без анализа: разрешение на анализ не выдано"
+            }
+            pendingUri = null
+        } else {
+            status = if (granted) "Анализ аудио разрешён" else "Разрешение не выдано"
+        }
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
@@ -98,20 +113,6 @@ private fun XHapticsApp() {
                 status = "Нужно разрешение на анализ аудио для преобразования музыки в вибрацию"
                 permission.launch(Manifest.permission.RECORD_AUDIO)
             }
-        }
-    }
-
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val uri = pendingUri
-        if (uri != null) {
-            if (granted) startTrack(uri, true)
-            else {
-                startTrack(uri, false)
-                status = "Аудио играет без анализа: разрешение на анализ не выдано"
-            }
-            pendingUri = null
-        } else {
-            status = if (granted) "Анализ аудио разрешён" else "Разрешение не выдано"
         }
     }
 
