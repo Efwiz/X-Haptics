@@ -20,6 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import android.view.HapticFeedbackConstants
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import android.provider.OpenableColumns
@@ -49,6 +51,7 @@ private fun displayName(context: android.content.Context, uri: android.net.Uri):
 private fun XHapticsApp() {
     val context = LocalContext.current
     val view = LocalView.current
+    val view = LocalView.current
     val engine = remember { HapticsEngine(context) }
     val audio = remember { AudioHapticsController(context) }
     var tab by remember { mutableIntStateOf(0) }
@@ -58,6 +61,10 @@ private fun XHapticsApp() {
     var phrase by remember { mutableStateOf("Привет! Это X-Haptics.") }
     var selectedAudio by remember { mutableStateOf<String?>(null) }
     val handler = remember { Handler(Looper.getMainLooper()) }
+
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        status = if (granted) "RECORD_AUDIO разрешено" else "RECORD_AUDIO не разрешено"
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -72,10 +79,6 @@ private fun XHapticsApp() {
             selectedAudio = displayName(context, uri)
             audio.play(uri, volume) { status = it }
         }
-    }
-
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        status = if (granted) "RECORD_AUDIO разрешено" else "RECORD_AUDIO не разрешено"
     }
 
     DisposableEffect(Unit) {
