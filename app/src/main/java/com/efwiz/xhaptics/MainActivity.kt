@@ -150,21 +150,41 @@ private fun XHapticsApp() {
                         HorizontalDivider()
                         Text("HAPTIC FEEDBACK", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Text("Системные тактильные отклики Android")
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    val done = view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                    status = if (done) "HapticFeedback: LONG_PRESS" else "Система не выполнила LONG_PRESS"
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("LONG PRESS") }
-                            OutlinedButton(
-                                onClick = {
-                                    val done = view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                    status = if (done) "HapticFeedback: KEYBOARD_TAP" else "Система не выполнила KEYBOARD_TAP"
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("KEYBOARD TAP") }
+                        val feedbacks = listOf(
+                            Triple("CONFIRM", HapticFeedbackConstants.CONFIRM, 30),
+                            Triple("REJECT", HapticFeedbackConstants.REJECT, 30),
+                            Triple("TOGGLE_ON", 21, 34),
+                            Triple("TOGGLE_OFF", 22, 34),
+                            Triple("LONG_PRESS", HapticFeedbackConstants.LONG_PRESS, 3),
+                            Triple("KEYBOARD_PRESS", HapticFeedbackConstants.KEYBOARD_PRESS, 27),
+                            Triple("KEYBOARD_RELEASE", HapticFeedbackConstants.KEYBOARD_RELEASE, 27),
+                            Triple("CLOCK_TICK", HapticFeedbackConstants.CLOCK_TICK, 21),
+                            Triple("CONTEXT_CLICK", HapticFeedbackConstants.CONTEXT_CLICK, 23),
+                            Triple("GESTURE_START", 12, 30),
+                            Triple("GESTURE_END", 13, 30),
+                            Triple("GESTURE_THRESHOLD_ACTIVATE", 23, 34),
+                            Triple("GESTURE_THRESHOLD_DEACTIVATE", 24, 34),
+                            Triple("TEXT_HANDLE_MOVE", HapticFeedbackConstants.TEXT_HANDLE_MOVE, 27),
+                            Triple("VIRTUAL_KEY", HapticFeedbackConstants.VIRTUAL_KEY, 3),
+                            Triple("VIRTUAL_KEY_RELEASE", HapticFeedbackConstants.VIRTUAL_KEY_RELEASE, 27),
+                            Triple("DRAG_START", 25, 34),
+                            Triple("SEGMENT_TICK", 26, 34),
+                            Triple("SEGMENT_FREQUENT_TICK", 27, 34)
+                        )
+                        feedbacks.chunked(2).forEach { pair ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                pair.forEach { (name, id, minApi) ->
+                                    OutlinedButton(
+                                        enabled = android.os.Build.VERSION.SDK_INT >= minApi,
+                                        onClick = {
+                                            val done = view.performHapticFeedback(id)
+                                            status = if (done) "Системный отклик: $name" else "Android не выполнил $name (проверь системную настройку тактильной отдачи)"
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text(if (android.os.Build.VERSION.SDK_INT >= minApi) name else "$name · API $minApi+") }
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
                     1 -> {
@@ -200,17 +220,16 @@ private fun XHapticsApp() {
                             handler.removeCallbacksAndMessages(null)
                             val events = phrase.lowercase().map { ch ->
                                 when (ch) {
-                                    'п','б','т','д','к','г','p','b','t','d','k','g' -> "THUD"
-                                    'р','ж','ш','щ','с','з','r','s','z','f','h' -> "SPIN"
-                                    'а','о','у','э','ы','я','ё','и','е','ю','a','e','i','o','u' -> "QUICK_RISE"
-                                    else -> "TICK"
+                                    'п','б','т','д','к','г','p','b','t','d','k','g' -> HapticFeedbackConstants.LONG_PRESS
+                                    'р','ж','ш','щ','с','з','r','s','z','f','h' -> HapticFeedbackConstants.CONTEXT_CLICK
+                                    'а','о','у','э','ы','я','ё','и','е','ю','a','e','i','o','u' -> HapticFeedbackConstants.KEYBOARD_PRESS
+                                    else -> HapticFeedbackConstants.CLOCK_TICK
                                 }
                             }.take(90)
                             events.forEachIndexed { index, event ->
-                                handler.postDelayed({ engine.playPrimitive(event, strength) }, index * 75L)
+                                handler.postDelayed({ view.performHapticFeedback(event) }, index * 75L)
                             }
-                            val supported = events.count { engine.isPrimitiveSupported(it) }
-                            status = "Поддерживается событий: $supported из ${events.size}"
+                            status = "Отправлено системных haptic-запросов: ${events.size}"
                         }, modifier = Modifier.fillMaxWidth()) { Text("Преобразовать в haptics") }
                         Text("Здесь используется только поддерживаемая мотором тактильная отдача.")
                     }
