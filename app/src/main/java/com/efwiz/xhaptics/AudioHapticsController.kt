@@ -1,168 +1,399 @@
 package com.efwiz.xhaptics
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.media.audiofx.Visualizer
+import android.media.AudioFormat
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.view.View
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import kotlin.math.PI
+import kotlin.math.sqrt
 
-/**
- * Plays the selected track and samples its output with Android Visualizer.
- * The samples drive vibrator primitives, with a waveform-pulse fallback.
- */
+private data class HapticFrame(val timeMs: Int, val eventType: Int)
+private data class DecodeResult(val frames: List<HapticFrame>, val durationMs: Int)
+
+/** Decodes audio to a haptic timeline first. No MediaPlayer or audio output is started. */
 class AudioHapticsController(
     private val context: Context,
     private val haptics: HapticsEngine
 ) {
-    private var player: MediaPlayer? = null
-    private var visualizer: Visualizer? = null
-    private var lastHapticAt = 0L
-    private var lastLevel = 0f
-    private var intensity = 1f
+    private val decoderExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile private var generation = 0
+    private var frames: List<HapticFrame> = emptyList()
+    private var durationMs = 0
+    private var playbackPositionMs = 0
+    private var startedAtMs = 0L
+    private var playing = false
+    private var intensity = .85f
     private var hapticsEnabled = true
-    private var analysisEnabled = false
+    private var outputView: View? = null
     private var statusCallback: ((String) -> Unit)? = null
+    private var pendingEvent: Runnable? = null
+    private var cursor = 0
 
-    fun play(uri: Uri, volume: Float, canAnalyze: Boolean, onStatus: (String) -> Unit) {
+    fun prepare(uri: Uri, onPrepared: (String, Int) -> Unit) {
         stop()
+        val requestId = ++generation
+        frames = emptyList()
+        durationMs = 0
+        playbackPositionMs = 0
+        onPrepared("Преобразую аудио в тактильную дорожку…", 0)
+
+        decoderExecutor.execute {
+            try {
+                val result = decode(uri, requestId)
+                if (requestId != generation || result == null) return@execute
+                mainHandler.post {
+                    if (requestId != generation) return@post
+                    frames = result.frames
+                    durationMs = result.durationMs
+                    playbackPositionMs = 0
+                    val message = if (frames.isEmpty()) {
+                        "Файл разобран, но в нём не найдено достаточно выраженных аудиособытий"
+                    } else {
+                        "Готово: ${frames.size} тактильных событий · оригинальный звук не запускался"
+                    }
+                    onPrepared(message, durationMs)
+                }
+            } catch (e: Exception) {
+                if (requestId == generation) {
+                    mainHandler.post {
+                        if (requestId == generation) {
+                            onPrepared("Не удалось преобразовать файл: ${e.localizedMessage ?: "ошибка декодирования"}", 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decode(uri: Uri, requestId: Int): DecodeResult? {
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        try {
+            extractor.setDataSource(context, uri, null)
+            var audioTrack = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val candidate = extractor.getTrackFormat(i)
+                val mime = candidate.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrack = i
+                    trackFormat = candidate
+                    break
+                }
+            }
+            if (audioTrack < 0 || trackFormat == null) throw IOException("В файле нет аудиодорожки")
+
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: throw IOException("Неизвестный аудиоформат")
+            val sampleRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+            val channels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+            val sourceDurationMs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                (trackFormat.getLong(MediaFormat.KEY_DURATION) / 1000L).toInt().coerceAtLeast(0)
+            } else 0
+
+            extractor.selectTrack(audioTrack)
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(trackFormat, null, null, 0)
+            decoder.start()
+
+            val eventFrames = ArrayList<HapticFrame>()
+            val windowSize = (sampleRate / 11).coerceIn(768, 8192)
+            var samplesInWindow = 0
+            var totalSamples = 0L
+            var sumSquares = 0.0
+            var bassSquares = 0.0
+            var midSquares = 0.0
+            var highSquares = 0.0
+            var bassFilter = 0f
+            var midFilter = 0f
+            var previousRms = 0f
+            var windowIndex = 0
+            val bassAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 150.0 / sampleRate)).toFloat()
+            val midAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 1800.0 / sampleRate)).toFloat()
+
+            fun finishWindow() {
+                if (samplesInWindow == 0) return
+                val count = samplesInWindow.toDouble()
+                val rms = sqrt(sumSquares / count).toFloat()
+                val bass = sqrt(bassSquares / count).toFloat()
+                val mid = sqrt(midSquares / count).toFloat()
+                val high = sqrt(highSquares / count).toFloat()
+                if (rms >= 0.022f) {
+                    val lowRatio = bass / (rms + 0.0001f)
+                    val midRatio = mid / (rms + 0.0001f)
+                    val highRatio = high / (rms + 0.0001f)
+                    val rising = rms > previousRms * 1.28f && rms > 0.045f
+                    val falling = previousRms > rms * 1.35f && previousRms > 0.045f
+                    val event = chooseEvent(rising, falling, lowRatio, midRatio, highRatio, rms, windowIndex)
+                    val atMs = ((totalSamples * 1000L) / sampleRate).toInt()
+                    eventFrames.add(HapticFrame(atMs, event))
+                }
+                previousRms = rms
+                windowIndex++
+                samplesInWindow = 0
+                sumSquares = 0.0
+                bassSquares = 0.0
+                midSquares = 0.0
+                highSquares = 0.0
+            }
+
+            fun acceptSample(sample: Float) {
+                val x = sample.coerceIn(-1f, 1f)
+                bassFilter += bassAlpha * (x - bassFilter)
+                midFilter += midAlpha * (x - midFilter)
+                val midBand = midFilter - bassFilter
+                val highBand = x - midFilter
+                sumSquares += x.toDouble() * x
+                bassSquares += bassFilter.toDouble() * bassFilter
+                midSquares += midBand.toDouble() * midBand
+                highSquares += highBand.toDouble() * highBand
+                samplesInWindow++
+                totalSamples++
+                if (samplesInWindow >= windowSize) finishWindow()
+            }
+
+            var inputDone = false
+            var outputDone = false
+            var pcmEncoding = if (trackFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                trackFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else AudioFormat.ENCODING_PCM_16BIT
+            var outputChannels = channels
+            val info = MediaCodec.BufferInfo()
+
+            while (!outputDone) {
+                if (requestId != generation) return null
+
+                if (!inputDone) {
+                    val inputIndex = decoder.dequeueInputBuffer(10_000)
+                    if (inputIndex >= 0) {
+                        val inputBuffer = decoder.getInputBuffer(inputIndex)
+                            ?: throw IOException("Не удалось получить входной буфер декодера")
+                        inputBuffer.clear()
+                        val size = extractor.readSampleData(inputBuffer, 0)
+                        if (size < 0) {
+                            decoder.queueInputBuffer(inputIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            val presentationTime = extractor.sampleTime.coerceAtLeast(0L)
+                            decoder.queueInputBuffer(inputIndex, 0, size, presentationTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outputIndex = decoder.dequeueOutputBuffer(info, 10_000)
+                when {
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outputFormat = decoder.outputFormat
+                        if (outputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            outputChannels = outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
+                        }
+                        if (outputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                    }
+                    outputIndex >= 0 -> {
+                        if (info.size > 0) {
+                            val outputBuffer = decoder.getOutputBuffer(outputIndex)
+                                ?: throw IOException("Декодер вернул пустой PCM-буфер")
+                            outputBuffer.position(info.offset)
+                            outputBuffer.limit(info.offset + info.size)
+                            val pcm = outputBuffer.slice().order(ByteOrder.LITTLE_ENDIAN)
+                            readPcm(pcm, pcmEncoding, outputChannels, ::acceptSample)
+                        }
+                        val endOfStream = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        decoder.releaseOutputBuffer(outputIndex, false)
+                        if (endOfStream) outputDone = true
+                    }
+                }
+            }
+            finishWindow()
+
+            val decodedDuration = if (totalSamples > 0L) {
+                ((totalSamples * 1000L) / sampleRate).toInt()
+            } else sourceDurationMs
+            val duration = maxOf(sourceDurationMs, decodedDuration, eventFrames.lastOrNull()?.timeMs ?: 0)
+            return DecodeResult(eventFrames, duration)
+        } finally {
+            try { decoder?.stop() } catch (_: Exception) {}
+            try { decoder?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun readPcm(buffer: ByteBuffer, encoding: Int, channels: Int, onMonoSample: (Float) -> Unit) {
+        val bytesPerSample = when (encoding) {
+            AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_32BIT -> 4
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+            AudioFormat.ENCODING_PCM_8BIT -> 1
+            else -> 2
+        }
+        val bytesPerFrame = bytesPerSample * channels
+        while (buffer.remaining() >= bytesPerFrame) {
+            var mixed = 0f
+            repeat(channels) {
+                val sample = when (encoding) {
+                    AudioFormat.ENCODING_PCM_FLOAT -> buffer.float
+                    AudioFormat.ENCODING_PCM_32BIT -> buffer.int / 2147483648f
+                    AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                        val b0 = buffer.get().toInt() and 0xFF
+                        val b1 = buffer.get().toInt() and 0xFF
+                        val b2 = buffer.get().toInt()
+                        var value = b0 or (b1 shl 8) or (b2 shl 16)
+                        if ((value and 0x800000) != 0) value = value or -0x1000000
+                        value / 8388608f
+                    }
+                    AudioFormat.ENCODING_PCM_8BIT -> ((buffer.get().toInt() and 0xFF) - 128) / 128f
+                    else -> buffer.short / 32768f
+                }
+                mixed += sample / channels
+            }
+            onMonoSample(mixed)
+        }
+    }
+
+    private fun chooseEvent(
+        rising: Boolean, falling: Boolean, bass: Float, mid: Float, treble: Float,
+        level: Float, index: Int
+    ): Int = when {
+        rising && bass > 0.58f -> HapticEventTypes.EFFECT_HEAVY_CLICK
+        rising && treble > 0.52f -> HapticEventTypes.EFFECT_DOUBLE_CLICK
+        rising && mid > 0.48f -> HapticEventTypes.CONFIRM
+        rising && level > 0.28f -> HapticEventTypes.GESTURE_THRESHOLD_ACTIVATE
+        rising -> HapticEventTypes.GESTURE_START
+        falling && bass > 0.52f -> HapticEventTypes.TOGGLE_OFF
+        falling && treble > 0.48f -> HapticEventTypes.KEYBOARD_RELEASE
+        falling && mid > 0.42f -> HapticEventTypes.GESTURE_THRESHOLD_DEACTIVATE
+        falling -> HapticEventTypes.GESTURE_END
+        bass > 0.68f -> HapticEventTypes.LONG_PRESS
+        treble > 0.66f -> if (index % 2 == 0) HapticEventTypes.SEGMENT_FREQUENT_TICK else HapticEventTypes.CLOCK_TICK
+        mid > 0.65f -> if (index % 2 == 0) HapticEventTypes.KEYBOARD_PRESS else HapticEventTypes.CONTEXT_CLICK
+        level > 0.32f -> if (index % 2 == 0) HapticEventTypes.VIRTUAL_KEY else HapticEventTypes.DRAG_START
+        level > 0.16f -> if (index % 2 == 0) HapticEventTypes.TEXT_HANDLE_MOVE else HapticEventTypes.VIRTUAL_KEY_RELEASE
+        bass > 0.42f -> HapticEventTypes.TOGGLE_ON
+        treble > 0.38f -> HapticEventTypes.SEGMENT_TICK
+        mid > 0.34f -> HapticEventTypes.EFFECT_CLICK
+        else -> HapticEventTypes.EFFECT_TICK
+    }
+
+    fun play(view: View, onStatus: (String) -> Unit) {
+        if (frames.isEmpty()) {
+            onStatus("Сначала выбери и преобразуй аудиофайл")
+            return
+        }
+        if (playbackPositionMs >= durationMs) playbackPositionMs = 0
+        outputView = view
         statusCallback = onStatus
-        analysisEnabled = canAnalyze
-        try {
-            val mp = MediaPlayer()
-            player = mp
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            mp.setDataSource(context, uri)
-            mp.setOnPreparedListener { ready ->
-                if (player !== ready) { ready.release(); return@setOnPreparedListener }
-                ready.setVolume(volume.coerceIn(0f, 1f), volume.coerceIn(0f, 1f))
-                ready.start()
-                if (analysisEnabled) attachVisualizer(ready.audioSessionId)
-                onStatus(
-                    if (visualizer != null) "Играет · звук преобразуется в вибрацию"
-                    else if (!analysisEnabled) "Играет · разреши анализ аудио для вибрации"
-                    else "Играет · анализ аудио недоступен, пробую обычные импульсы при повторном запуске"
-                )
+        playing = true
+        startedAtMs = SystemClock.elapsedRealtime()
+        scheduleNextEvent()
+        onStatus("Играет только тактильная дорожка · звук отключён")
+    }
+
+    private fun scheduleNextEvent() {
+        if (!playing) return
+        val frame = frames.getOrNull(nextFrameIndex())
+        if (frame == null) {
+            val remaining = (durationMs - currentPosition()).coerceAtLeast(0)
+            val endTask = Runnable {
+                playbackPositionMs = durationMs
+                playing = false
+                haptics.cancel()
+                statusCallback?.invoke("Тактильная дорожка завершена")
             }
-            mp.setOnCompletionListener {
-                stopHapticsOnly()
-                statusCallback?.invoke("Трек завершён")
-            }
-            mp.setOnErrorListener { _, what, extra ->
-                statusCallback?.invoke("Ошибка воспроизведения ($what/$extra)")
-                true
-            }
-            mp.prepareAsync()
-            onStatus("Загружаю аудио…")
-        } catch (e: Exception) {
-            stop()
-            onStatus("Не удалось открыть файл: ${e.localizedMessage ?: "ошибка"}")
+            pendingEvent = endTask
+            mainHandler.postDelayed(endTask, remaining.toLong())
+            return
+        }
+
+        val wait = (frame.timeMs - currentPosition()).coerceAtLeast(0)
+        val task = Runnable {
+            if (!playing) return@Runnable
+            if (hapticsEnabled) outputView?.let { haptics.playAudioEvent(it, frame.eventType, intensity) }
+            advanceFrameCursor()
+            scheduleNextEvent()
+        }
+        pendingEvent = task
+        mainHandler.postDelayed(task, wait.toLong())
+    }
+
+    private fun nextFrameIndex(): Int {
+        while (cursor < frames.size && frames[cursor].timeMs < playbackPositionMs) cursor++
+        return cursor
+    }
+
+    private fun advanceFrameCursor() {
+        if (cursor < frames.size) cursor++
+    }
+
+    private fun currentPosition(): Int =
+        if (playing) (playbackPositionMs + (SystemClock.elapsedRealtime() - startedAtMs).toInt()).coerceIn(0, durationMs)
+        else playbackPositionMs
+
+    fun pause() {
+        if (!playing) return
+        playbackPositionMs = currentPosition()
+        playing = false
+        pendingEvent?.let { mainHandler.removeCallbacks(it) }
+        pendingEvent = null
+        haptics.cancel()
+    }
+
+    fun resume(view: View, onStatus: (String) -> Unit) = play(view, onStatus)
+
+    fun seekTo(positionMs: Int) {
+        val wasPlaying = playing
+        if (wasPlaying) {
+            playbackPositionMs = currentPosition()
+            playing = false
+            pendingEvent?.let { mainHandler.removeCallbacks(it) }
+            pendingEvent = null
+        }
+        playbackPositionMs = positionMs.coerceIn(0, durationMs)
+        cursor = frames.indexOfFirst { it.timeMs >= playbackPositionMs }.let { if (it < 0) frames.size else it }
+        if (wasPlaying) {
+            playing = true
+            startedAtMs = SystemClock.elapsedRealtime()
+            scheduleNextEvent()
         }
     }
 
-    private fun attachVisualizer(sessionId: Int) {
-        releaseVisualizer()
-        try {
-            val v = Visualizer(sessionId)
-            val size = Visualizer.getCaptureSizeRange()[1].coerceAtMost(1024)
-            v.captureSize = size
-            v.setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
-                override fun onWaveFormDataCapture(v: Visualizer, waveform: ByteArray, samplingRate: Int) {
-                    var sum = 0.0
-                    for (sample in waveform) {
-                        val centered = (sample.toInt() and 0xFF) - 128
-                        sum += centered.toDouble() * centered
-                    }
-                    val rms = kotlin.math.sqrt(sum / waveform.size.coerceAtLeast(1)) / 128.0
-                    lastLevel = (rms.toFloat() * 1.65f).coerceIn(0f, 1f)
-                    dispatchHaptic(lastLevel, false)
-                }
-
-                override fun onFftDataCapture(v: Visualizer, fft: ByteArray, samplingRate: Int) {
-                    if (fft.size < 8) return
-                    var bass = 0.0
-                    var treble = 0.0
-                    val bins = fft.size / 2
-                    for (i in 2 until bins) {
-                        val re = fft[i * 2].toInt()
-                        val im = fft[i * 2 + 1].toInt()
-                        val energy = re * re + im * im
-                        if (i < 9) bass += energy else treble += energy
-                    }
-                    dispatchHaptic(lastLevel, bass > treble * 0.7)
-                }
-            }, (Visualizer.getMaxCaptureRate() / 2).coerceAtLeast(8000), true, true)
-            v.enabled = true
-            visualizer = v
-        } catch (_: Exception) {
-            releaseVisualizer()
-            statusCallback?.invoke("Анализ звука заблокирован Android; проверь разрешение микрофона")
-        }
+    fun stop() {
+        playing = false
+        pendingEvent?.let { mainHandler.removeCallbacks(it) }
+        pendingEvent = null
+        playbackPositionMs = 0
+        cursor = 0
+        haptics.cancel()
     }
 
-    private fun dispatchHaptic(level: Float, bass: Boolean) {
-        if (!hapticsEnabled || level < 0.055f) return
-        val now = SystemClock.elapsedRealtime()
-        // The visualizer can callback very frequently; throttle to a musical, motor-safe cadence.
-        if (now - lastHapticAt < 48L) return
-        lastHapticAt = now
-        haptics.playAudioFrame(level, bass, intensity)
-    }
+    fun isPlaying(): Boolean = playing
+    fun duration(): Int = durationMs
+    fun position(): Int = currentPosition()
 
     fun setHapticsEnabled(enabled: Boolean) {
         hapticsEnabled = enabled
         if (!enabled) haptics.cancel()
     }
 
-    fun setIntensity(value: Float) { intensity = value.coerceIn(0f, 1f) }
+    fun setIntensity(value: Float) { intensity = value.coerceIn(0.1f, 1f) }
 
-    fun setVolume(value: Float) {
-        try { player?.setVolume(value.coerceIn(0f, 1f), value.coerceIn(0f, 1f)) } catch (_: Exception) {}
-    }
-
-    fun pause() {
-        try { if (player?.isPlaying == true) player?.pause() } catch (_: Exception) {}
-        haptics.cancel()
-    }
-
-    fun resume() {
-        try { player?.start() } catch (_: Exception) {}
-    }
-
-    fun seekTo(positionMs: Int) {
-        try { player?.seekTo(positionMs.coerceAtLeast(0)) } catch (_: Exception) {}
-    }
-
-    fun isPlaying(): Boolean = try { player?.isPlaying == true } catch (_: Exception) { false }
-    fun duration(): Int = try { player?.duration ?: 0 } catch (_: Exception) { 0 }
-    fun position(): Int = try { player?.currentPosition ?: 0 } catch (_: Exception) { 0 }
-
-    private fun stopHapticsOnly() {
-        haptics.cancel()
-        releaseVisualizer()
-    }
-
-    private fun releaseVisualizer() {
-        try { visualizer?.enabled = false; visualizer?.release() } catch (_: Exception) {}
-        visualizer = null
-    }
-
-    fun stop() {
-        stopHapticsOnly()
-        try {
-            player?.setOnPreparedListener(null)
-            player?.setOnCompletionListener(null)
-            player?.setOnErrorListener(null)
-            if (player != null) {
-                if (player?.isPlaying == true) player?.stop()
-                player?.release()
-            }
-        } catch (_: Exception) {}
-        player = null
+    fun release() {
+        generation++
+        stop()
+        frames = emptyList()
+        decoderExecutor.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
     }
 }
