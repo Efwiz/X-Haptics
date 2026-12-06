@@ -2,6 +2,7 @@ package com.efwiz.xhaptics
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioEffect
 import android.media.MediaPlayer
 import android.media.audiofx.HapticGenerator
 import android.net.Uri
@@ -16,41 +17,65 @@ class AudioHapticsController(private val context: Context) {
         try {
             val mp = MediaPlayer()
             player = mp
+
             mp.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    // Haptic channels are muted by default for audio-coupled content.
+                    .setHapticChannelsMuted(false)
                     .build()
             )
             mp.setDataSource(context, uri)
+
             mp.setOnPreparedListener { ready ->
-                ready.setVolume(volume.coerceIn(0f, 1f), volume.coerceIn(0f, 1f))
-                if (Build.VERSION.SDK_INT >= 31 && HapticGenerator.isAvailable()) {
-                    try {
-                        generator = HapticGenerator.create(ready.audioSessionId)?.apply {
-                            setEnabled(true)
-                        }
-                        onStatus(
-                            if (generator != null) "Аудио + HapticGenerator активен"
-                            else "Аудио играет; HapticGenerator недоступен"
-                        )
-                    } catch (_: Exception) {
-                        onStatus("Аудио играет; HapticGenerator недоступен")
-                    }
-                } else {
-                    onStatus("Аудио играет; HapticGenerator недоступен")
+                if (player !== ready) {
+                    ready.release()
+                    return@setOnPreparedListener
                 }
+
+                ready.setVolume(volume.coerceIn(0f, 1f), volume.coerceIn(0f, 1f))
+
+                var hapticsEnabled = false
+                if (Build.VERSION.SDK_INT >= 31) {
+                    try {
+                        if (HapticGenerator.isAvailable()) {
+                            val effect = HapticGenerator.create(ready.audioSessionId)
+                            if (effect != null) {
+                                if (effect.setEnabled(true) == AudioEffect.SUCCESS) {
+                                    generator = effect
+                                    hapticsEnabled = true
+                                } else {
+                                    effect.release()
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        hapticsEnabled = false
+                    }
+                }
+
                 ready.start()
+                onStatus(
+                    if (hapticsEnabled) "Играет: аудио + HapticGenerator"
+                    else "Играет аудио · генерация тактильного сигнала не поддерживается устройством"
+                )
             }
-            mp.setOnCompletionListener { onStatus("Воспроизведение завершено") }
-            mp.setOnErrorListener { _, _, _ ->
-                onStatus("Не удалось декодировать файл")
+
+            mp.setOnCompletionListener {
+                onStatus("Воспроизведение завершено")
+            }
+
+            mp.setOnErrorListener { _, what, extra ->
+                onStatus("Ошибка воспроизведения ($what/$extra)")
                 true
             }
+
             mp.prepareAsync()
-            onStatus("Подготовка аудио…")
+            onStatus("Открываю аудиофайл…")
         } catch (e: Exception) {
-            onStatus("Ошибка: " + (e.localizedMessage ?: "не удалось открыть файл"))
+            stop()
+            onStatus("Не удалось открыть файл: " + (e.localizedMessage ?: "неизвестная ошибка"))
         }
     }
 
@@ -61,7 +86,11 @@ class AudioHapticsController(private val context: Context) {
         } catch (_: Exception) {
         }
         generator = null
+
         try {
+            player?.setOnPreparedListener(null)
+            player?.setOnCompletionListener(null)
+            player?.setOnErrorListener(null)
             player?.stop()
             player?.release()
         } catch (_: Exception) {
@@ -70,6 +99,9 @@ class AudioHapticsController(private val context: Context) {
     }
 
     fun setVolume(value: Float) {
-        player?.setVolume(value.coerceIn(0f, 1f), value.coerceIn(0f, 1f))
+        try {
+            player?.setVolume(value.coerceIn(0f, 1f), value.coerceIn(0f, 1f))
+        } catch (_: Exception) {
+        }
     }
 }
