@@ -1,8 +1,6 @@
 package com.efwiz.xhaptics
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -29,8 +27,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
@@ -60,42 +58,37 @@ private fun timeLabel(ms: Int): String {
 @Composable
 private fun XHapticsApp() {
     val context = LocalContext.current
+    val appView = LocalView.current
     val engine = remember { HapticsEngine(context) }
     val audio = remember { AudioHapticsController(context, engine) }
     var tab by remember { mutableIntStateOf(1) }
     var strength by remember { mutableFloatStateOf(.75f) }
-    var volume by remember { mutableFloatStateOf(.65f) }
     var status by remember { mutableStateOf("Выбери трек и включи тактильный анализ") }
     var phrase by remember { mutableStateOf("Привет! Это X-Haptics.") }
     var selectedAudio by remember { mutableStateOf("Трек не выбран") }
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
-    var pendingUri by remember { mutableStateOf<Uri?>(null) }
     var playing by remember { mutableStateOf(false) }
+    var prepared by remember { mutableStateOf(false) }
+    var preparing by remember { mutableStateOf(false) }
     var hapticsOn by remember { mutableStateOf(true) }
     var duration by remember { mutableIntStateOf(0) }
     var position by remember { mutableIntStateOf(0) }
     var dragging by remember { mutableStateOf(false) }
     val handler = remember { Handler(Looper.getMainLooper()) }
 
-    fun startTrack(uri: Uri, analyze: Boolean) {
-        audio.play(uri, volume, analyze) { message ->
+    fun startTrack(uri: Uri) {
+        prepared = false
+        preparing = true
+        playing = false
+        duration = 0
+        position = 0
+        status = "Преобразую аудио в тактильную дорожку…"
+        audio.prepare(uri) { message, trackDuration ->
             status = message
-            if (message == "Трек завершён") playing = false
-        }
-        playing = true
-    }
-
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val uri = pendingUri
-        if (uri != null) {
-            if (granted) startTrack(uri, true)
-            else {
-                startTrack(uri, false)
-                status = "Аудио играет без анализа: разрешение на анализ не выдано"
-            }
-            pendingUri = null
-        } else {
-            status = if (granted) "Анализ аудио разрешён" else "Разрешение не выдано"
+            preparing = false
+            prepared = trackDuration > 0
+            duration = trackDuration
+            position = 0
         }
     }
 
@@ -106,18 +99,12 @@ private fun XHapticsApp() {
             } catch (_: SecurityException) {}
             selectedUri = uri
             selectedAudio = displayName(context, uri)
-            pendingUri = uri
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                startTrack(uri, true)
-            } else {
-                status = "Нужно разрешение на анализ аудио для преобразования музыки в вибрацию"
-                permission.launch(Manifest.permission.RECORD_AUDIO)
-            }
+            startTrack(uri)
         }
     }
 
     DisposableEffect(Unit) {
-        onDispose { audio.stop(); engine.cancel(); handler.removeCallbacksAndMessages(null) }
+        onDispose { audio.release(); engine.cancel(); handler.removeCallbacksAndMessages(null) }
     }
 
     LaunchedEffect(playing, selectedUri, dragging) {
@@ -206,7 +193,16 @@ private fun XHapticsApp() {
                                     Icon(Icons.Filled.GraphicEq, null, tint = Color(0xFFE0D2FF), modifier = Modifier.size(100.dp))
                                 }
                                 Text(selectedAudio, style = MaterialTheme.typography.titleMedium, maxLines = 2)
-                                Text(if (playing) "СЕЙЧАС ИГРАЕТ" else "ГОТОВ К ВОСПРОИЗВЕДЕНИЮ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    when {
+                                        preparing -> "ПРЕОБРАЗОВАНИЕ ФАЙЛА…"
+                                        playing -> "ВИБРОВОСПРОИЗВЕДЕНИЕ"
+                                        prepared -> "ГОТОВО К ВИБРОВОСПРОИЗВЕДЕНИЮ"
+                                        else -> "ВЫБЕРИ АУДИОФАЙЛ"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                                 Slider(
                                     value = if (duration > 0) position.coerceIn(0, duration).toFloat() else 0f,
                                     onValueChange = {
@@ -218,7 +214,7 @@ private fun XHapticsApp() {
                                         dragging = false
                                     },
                                     valueRange = 0f..(duration.coerceAtLeast(1).toFloat()),
-                                    enabled = duration > 0
+                                    enabled = prepared && duration > 0
                                 )
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(timeLabel(position), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -236,19 +232,31 @@ private fun XHapticsApp() {
                                         onClick = {
                                             if (playing) {
                                                 audio.pause()
+                                                position = audio.position()
                                                 playing = false
-                                                status = "Пауза"
-                                            } else if (selectedUri != null && duration > 0) {
-                                                audio.resume()
-                                                playing = true
-                                                status = "Продолжаю воспроизведение"
-                                            } else {
+                                                status = "Пауза тактильного воспроизведения"
+                                            } else if (prepared) {
+                                                audio.resume(appView) { message ->
+                                                    status = message
+                                                    if (message == "Тактильная дорожка завершена") playing = false
+                                                }
+                                                playing = audio.isPlaying()
+                                            } else if (!preparing) {
                                                 picker.launch(arrayOf("audio/*"))
                                             }
                                         },
+                                        enabled = !preparing && (prepared || selectedUri == null),
                                         modifier = Modifier.size(68.dp)
                                     ) {
-                                        Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (playing) "Пауза" else "Играть", modifier = Modifier.size(38.dp))
+                                        Icon(
+                                            when {
+                                                playing -> Icons.Filled.Pause
+                                                preparing -> Icons.Filled.HourglassTop
+                                                else -> Icons.Filled.PlayArrow
+                                            },
+                                            if (playing) "Пауза" else "Вибровоспроизведение",
+                                            modifier = Modifier.size(38.dp)
+                                        )
                                     }
                                     IconButton(onClick = { audio.seekTo((position + 10000).coerceAtMost(duration)); position = (position + 10000).coerceAtMost(duration) }) {
                                         Icon(Icons.Filled.Forward10, "Вперёд на 10 секунд", modifier = Modifier.size(30.dp))
@@ -264,8 +272,7 @@ private fun XHapticsApp() {
                                         audio.stop()
                                         playing = false
                                         position = 0
-                                        duration = 0
-                                        status = "Воспроизведение остановлено"
+                                        status = "Тактильное воспроизведение остановлено"
                                     }, modifier = Modifier.weight(1f)) {
                                         Icon(Icons.Filled.Stop, null)
                                         Spacer(Modifier.width(8.dp))
@@ -280,7 +287,7 @@ private fun XHapticsApp() {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text("Тактильная дорожка", style = MaterialTheme.typography.titleSmall)
-                                        Text("Примитивы + автоматические импульсы", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text("23 системных отклика и predefined-эффекта · без звука", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     Switch(checked = hapticsOn, onCheckedChange = {
                                         hapticsOn = it
@@ -292,13 +299,12 @@ private fun XHapticsApp() {
                                     strength = it
                                     audio.setIntensity(it)
                                 })
-                                Text("Громкость динамика · ${(volume * 100).toInt()}%")
-                                Slider(value = volume, onValueChange = { volume = it; audio.setVolume(it) })
+                                Text("Скорость событий зависит от ритма трека · частота до 11 кадров/с")
                             }
                         }
                         Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
                         Text(
-                            "Если конкретные примитивы не поддерживаются, X-Haptics использует короткие импульсы вибромотора. Для анализа аудио требуется разрешение RECORD_AUDIO.",
+                            "Файл сначала декодируется в PCM и преобразуется в последовательность системных haptic-событий. При воспроизведении музыка не включается; ощущение зависит от поддержки эффектов прошивкой и мотором.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -321,9 +327,12 @@ private fun XHapticsApp() {
                                 }
                             }.take(90)
                             events.forEachIndexed { index, event ->
-                                handler.postDelayed({ android.view.View(context).performHapticFeedback(event) }, index * 75L)
+                                handler.postDelayed({
+                                    val performed = appView.performHapticFeedback(event)
+                                    if (!performed) engine.playTextFallback(strength)
+                                }, index * 90L)
                             }
-                            status = "Отправлено системных haptic-запросов: ${events.size}"
+                            status = "Текст преобразован в ${events.size} тактильных событий"
                         }, modifier = Modifier.fillMaxWidth()) { Text("Преобразовать в haptics") }
                     }
                 }
