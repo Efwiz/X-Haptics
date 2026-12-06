@@ -85,8 +85,17 @@ private fun XHapticsApp() {
         status = "Преобразую аудио в тактильную дорожку…"
         audio.prepare(uri) { message, trackDuration ->
             status = message
+            if (message.startsWith("Преобразую аудио")) {
+                // Keep the loading state until PCM analysis has actually completed.
+                return@prepare
+            }
             preparing = false
-            prepared = trackDuration > 0 && message.startsWith("Готово:")
+            if (trackDuration <= 0 || message.startsWith("Файл разобран")) {
+                prepared = false
+            } else if (message.startsWith("Готово:")) {
+                prepared = true
+            }
+            // A later optional MediaPlayer error must not disable an already prepared haptic timeline.
             duration = trackDuration
             position = 0
         }
@@ -238,7 +247,10 @@ private fun XHapticsApp() {
                                             } else if (prepared) {
                                                 audio.resume(appView) { message ->
                                                     status = message
-                                                    if (message == "Тактильная дорожка завершена") playing = false
+                                                    if (message == "Тактильная дорожка завершена") {
+                                                        playing = false
+                                                        position = duration
+                                                    }
                                                 }
                                                 playing = audio.isPlaying()
                                             } else if (!preparing) {
