@@ -55,7 +55,7 @@ class HapticsEngine(context: Context) {
     fun isPredefinedEffectSupported(effectId: Int): Boolean {
         return Build.VERSION.SDK_INT >= 30 &&
             available() &&
-            vibrator.areAllEffectsSupported(effectId)
+            vibrator.areEffectsSupported(effectId).firstOrNull() == VibrationEffect.EFFECT_SUPPORT_YES
     }
 
     fun playPredefinedEffect(effectId: Int): Boolean {
