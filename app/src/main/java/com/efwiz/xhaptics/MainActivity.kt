@@ -3,26 +3,34 @@ package com.efwiz.xhaptics
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.VibrationEffect
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.HapticFeedbackConstants
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import android.provider.OpenableColumns
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,7 +39,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun displayName(context: android.content.Context, uri: android.net.Uri): String {
+private fun displayName(context: android.content.Context, uri: Uri): String {
     return try {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
@@ -39,175 +47,260 @@ private fun displayName(context: android.content.Context, uri: android.net.Uri):
                 if (index >= 0) cursor.getString(index) else null
             } else null
         } ?: uri.lastPathSegment ?: "Аудиофайл"
-    } catch (_: Exception) {
-        uri.lastPathSegment ?: "Аудиофайл"
-    }
+    } catch (_: Exception) { uri.lastPathSegment ?: "Аудиофайл" }
+}
+
+private fun timeLabel(ms: Int): String {
+    val seconds = (ms.coerceAtLeast(0) / 1000)
+    return "%d:%02d".format(seconds / 60, seconds % 60)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun XHapticsApp() {
     val context = LocalContext.current
-    val view = LocalView.current
     val engine = remember { HapticsEngine(context) }
-    val audio = remember { AudioHapticsController(context) }
-    var tab by remember { mutableIntStateOf(0) }
+    val audio = remember { AudioHapticsController(context, engine) }
+    var tab by remember { mutableIntStateOf(1) }
     var strength by remember { mutableFloatStateOf(.75f) }
     var volume by remember { mutableFloatStateOf(.65f) }
-    var status by remember { mutableStateOf("Готово") }
+    var status by remember { mutableStateOf("Выбери трек и включи тактильный анализ") }
     var phrase by remember { mutableStateOf("Привет! Это X-Haptics.") }
-    var selectedAudio by remember { mutableStateOf<String?>(null) }
+    var selectedAudio by remember { mutableStateOf("Трек не выбран") }
+    var selectedUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingUri by remember { mutableStateOf<Uri?>(null) }
+    var playing by remember { mutableStateOf(false) }
+    var hapticsOn by remember { mutableStateOf(true) }
+    var duration by remember { mutableIntStateOf(0) }
+    var position by remember { mutableIntStateOf(0) }
+    var dragging by remember { mutableStateOf(false) }
     val handler = remember { Handler(Looper.getMainLooper()) }
+
+    fun startTrack(uri: Uri, analyze: Boolean) {
+        audio.play(uri, volume, analyze) { message ->
+            status = message
+            if (message == "Трек завершён") playing = false
+        }
+        playing = true
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: SecurityException) {
-                // Some document providers grant only temporary read access.
-            }
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) {}
+            selectedUri = uri
             selectedAudio = displayName(context, uri)
-            audio.play(uri, volume) { status = it }
+            pendingUri = uri
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                startTrack(uri, true)
+            } else {
+                status = "Нужно разрешение на анализ аудио для преобразования музыки в вибрацию"
+                permission.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        status = if (granted) "RECORD_AUDIO разрешено" else "RECORD_AUDIO не разрешено"
+        val uri = pendingUri
+        if (uri != null) {
+            if (granted) startTrack(uri, true)
+            else {
+                startTrack(uri, false)
+                status = "Аудио играет без анализа: разрешение на анализ не выдано"
+            }
+            pendingUri = null
+        } else {
+            status = if (granted) "Анализ аудио разрешён" else "Разрешение не выдано"
+        }
     }
 
     DisposableEffect(Unit) {
         onDispose { audio.stop(); engine.cancel(); handler.removeCallbacksAndMessages(null) }
     }
 
-    MaterialTheme(colorScheme = darkColorScheme()) {
+    LaunchedEffect(playing, selectedUri, dragging) {
+        while (playing && !dragging) {
+            position = audio.position()
+            duration = audio.duration()
+            delay(180)
+        }
+    }
+
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Color(0xFFD0BCFF),
+            onPrimary = Color(0xFF381E72),
+            secondary = Color(0xFFCCC2DC),
+            background = Color(0xFF100F14),
+            surface = Color(0xFF1B1921),
+            surfaceVariant = Color(0xFF302D38)
+        )
+    ) {
         Scaffold(
-            topBar = { TopAppBar(title = { Text("X-Haptics") }) },
+            containerColor = MaterialTheme.colorScheme.background,
+            topBar = {
+                TopAppBar(
+                    title = { Text("X-Haptics") },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                )
+            },
             bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = {}, label = { Text("Пэды") })
-                    NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = {}, label = { Text("Аудио") })
-                    NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = {}, label = { Text("Текст") })
+                NavigationBar(containerColor = Color(0xFF1D1B22)) {
+                    NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Icon(Icons.Filled.Waves, null) }, label = { Text("Пэды") })
+                    NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Filled.MusicNote, null) }, label = { Text("Плеер") })
+                    NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Icon(Icons.Filled.TextFields, null) }, label = { Text("Текст") })
                 }
             }
         ) { padding ->
             Column(
-                Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 when (tab) {
                     0 -> {
                         Text("HAPTIC PADS", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        Text("Проверка реальных возможностей вибромотора. Неподдерживаемые эффекты не заменяются обычным жужжанием.")
-
+                        Text("Тест отдельных эффектов и примитивов вибромотора.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         val primitives = listOf("THUD", "CLICK", "TICK", "LOW_TICK", "QUICK_RISE", "QUICK_FALL", "SPIN")
                         primitives.chunked(2).forEach { pair ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 pair.forEach { name ->
                                     val supported = engine.isPrimitiveSupported(name)
-                                    Button(
-                                        enabled = supported,
+                                    OutlinedButton(
+                                        enabled = engine.available(),
                                         onClick = {
-                                            status = if (engine.playPrimitive(name, strength)) "Выполнено: $name" else "$name не удалось воспроизвести"
+                                            status = if (supported && engine.playPrimitive(name, strength)) "Выполнено: $name"
+                                            else if (engine.playAudioFrame(.5f, false, strength)) "Выполнено через обычный импульс"
+                                            else "Вибрация недоступна"
                                         },
-                                        modifier = Modifier.weight(1f).height(58.dp)
-                                    ) {
-                                        Text(if (supported) name else "$name · N/A")
-                                    }
+                                        modifier = Modifier.weight(1f).height(54.dp)
+                                    ) { Text(if (supported) name else "$name · fallback") }
                                 }
                                 if (pair.size == 1) Spacer(Modifier.weight(1f))
                             }
                         }
-
-                        Text("Сила примитива · " + (strength * 100).toInt() + "%")
+                        Text("Интенсивность · ${(strength * 100).toInt()}%")
                         Slider(value = strength, onValueChange = { strength = it })
-
-                        HorizontalDivider()
-                        Text("PREDEFINED EFFECTS", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        val effects = listOf(
-                            "CLICK" to VibrationEffect.EFFECT_CLICK,
-                            "TICK" to VibrationEffect.EFFECT_TICK,
-                            "HEAVY CLICK" to VibrationEffect.EFFECT_HEAVY_CLICK,
-                            "DOUBLE CLICK" to VibrationEffect.EFFECT_DOUBLE_CLICK
-                        )
-                        effects.chunked(2).forEach { pair ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                pair.forEach { (name, id) ->
-                                    val supported = engine.isPredefinedEffectSupported(id)
-                                    OutlinedButton(
-                                        enabled = supported,
-                                        onClick = {
-                                            status = if (engine.playPredefinedEffect(id)) "Выполнено: $name" else "$name не удалось воспроизвести"
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text(if (supported) name else "$name · N/A") }
-                                }
-                            }
-                        }
-
-                        HorizontalDivider()
-                        Text("HAPTIC FEEDBACK", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        Text("Системные тактильные отклики Android")
-                        val feedbacks = listOf(
-                            Triple("CONFIRM", HapticFeedbackConstants.CONFIRM, 30),
-                            Triple("REJECT", HapticFeedbackConstants.REJECT, 30),
-                            Triple("TOGGLE_ON", 21, 34),
-                            Triple("TOGGLE_OFF", 22, 34),
-                            Triple("LONG_PRESS", HapticFeedbackConstants.LONG_PRESS, 3),
-                            Triple("KEYBOARD_PRESS", HapticFeedbackConstants.KEYBOARD_PRESS, 27),
-                            Triple("KEYBOARD_RELEASE", HapticFeedbackConstants.KEYBOARD_RELEASE, 27),
-                            Triple("CLOCK_TICK", HapticFeedbackConstants.CLOCK_TICK, 21),
-                            Triple("CONTEXT_CLICK", HapticFeedbackConstants.CONTEXT_CLICK, 23),
-                            Triple("GESTURE_START", 12, 30),
-                            Triple("GESTURE_END", 13, 30),
-                            Triple("GESTURE_THRESHOLD_ACTIVATE", 23, 34),
-                            Triple("GESTURE_THRESHOLD_DEACTIVATE", 24, 34),
-                            Triple("TEXT_HANDLE_MOVE", HapticFeedbackConstants.TEXT_HANDLE_MOVE, 27),
-                            Triple("VIRTUAL_KEY", HapticFeedbackConstants.VIRTUAL_KEY, 3),
-                            Triple("VIRTUAL_KEY_RELEASE", HapticFeedbackConstants.VIRTUAL_KEY_RELEASE, 27),
-                            Triple("DRAG_START", 25, 34),
-                            Triple("SEGMENT_TICK", 26, 34),
-                            Triple("SEGMENT_FREQUENT_TICK", 27, 34)
-                        )
-                        feedbacks.chunked(2).forEach { pair ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                pair.forEach { (name, id, minApi) ->
-                                    OutlinedButton(
-                                        enabled = android.os.Build.VERSION.SDK_INT >= minApi,
-                                        onClick = {
-                                            val done = view.performHapticFeedback(id)
-                                            status = if (done) "Системный отклик: $name" else "Android не выполнил $name (проверь системную настройку тактильной отдачи)"
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text(if (android.os.Build.VERSION.SDK_INT >= minApi) name else "$name · API $minApi+") }
-                                }
-                                if (pair.size == 1) Spacer(Modifier.weight(1f))
-                            }
-                        }
+                        Text("Наличие вибромотора: ${if (engine.available()) "обнаружен" else "не обнаружен"}")
                     }
                     1 -> {
-                        Text("DIRECT AUDIO → HAPTICS", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        Text("Выбери аудиофайл. HapticGenerator работает только если его поддерживают прошивка и вибромотор.")
-                        Button(onClick = { picker.launch(arrayOf("audio/*")) }, modifier = Modifier.fillMaxWidth()) {
-                            Text("Выбрать аудиофайл")
+                        Text("MUSIC → HAPTICS", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("Почувствуй ритм трека. Громкость и частотные составляющие управляют рисунком вибрации.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(28.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF211E29))
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Box(
+                                    Modifier.fillMaxWidth().aspectRatio(1.15f).clip(RoundedCornerShape(22.dp))
+                                        .background(Brush.linearGradient(listOf(Color(0xFF46366C), Color(0xFF201D2B), Color(0xFF332B48)))),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.GraphicEq, null, tint = Color(0xFFE0D2FF), modifier = Modifier.size(100.dp))
+                                }
+                                Text(selectedAudio, style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                                Text(if (playing) "СЕЙЧАС ИГРАЕТ" else "ГОТОВ К ВОСПРОИЗВЕДЕНИЮ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                Slider(
+                                    value = if (duration > 0) position.coerceIn(0, duration).toFloat() else 0f,
+                                    onValueChange = {
+                                        dragging = true
+                                        position = it.toInt()
+                                    },
+                                    onValueChangeFinished = {
+                                        audio.seekTo(position)
+                                        dragging = false
+                                    },
+                                    valueRange = 0f..(duration.coerceAtLeast(1).toFloat()),
+                                    enabled = duration > 0
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(timeLabel(position), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(timeLabel(duration), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(onClick = { audio.seekTo((position - 10000).coerceAtLeast(0)); position = (position - 10000).coerceAtLeast(0) }) {
+                                        Icon(Icons.Filled.Replay10, "Назад на 10 секунд", modifier = Modifier.size(30.dp))
+                                    }
+                                    FilledIconButton(
+                                        onClick = {
+                                            if (playing) {
+                                                audio.pause()
+                                                playing = false
+                                                status = "Пауза"
+                                            } else if (selectedUri != null && duration > 0) {
+                                                audio.resume()
+                                                playing = true
+                                                status = "Продолжаю воспроизведение"
+                                            } else {
+                                                picker.launch(arrayOf("audio/*"))
+                                            }
+                                        },
+                                        modifier = Modifier.size(68.dp)
+                                    ) {
+                                        Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, if (playing) "Пауза" else "Играть", modifier = Modifier.size(38.dp))
+                                    }
+                                    IconButton(onClick = { audio.seekTo((position + 10000).coerceAtMost(duration)); position = (position + 10000).coerceAtMost(duration) }) {
+                                        Icon(Icons.Filled.Forward10, "Вперёд на 10 секунд", modifier = Modifier.size(30.dp))
+                                    }
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedButton(onClick = { picker.launch(arrayOf("audio/*")) }, modifier = Modifier.weight(1f)) {
+                                        Icon(Icons.Filled.FolderOpen, null)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Открыть трек")
+                                    }
+                                    OutlinedButton(onClick = {
+                                        audio.stop()
+                                        playing = false
+                                        position = 0
+                                        duration = 0
+                                        status = "Воспроизведение остановлено"
+                                    }, modifier = Modifier.weight(1f)) {
+                                        Icon(Icons.Filled.Stop, null)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Стоп")
+                                    }
+                                }
+                            }
                         }
-                        Text("Файл: " + (selectedAudio ?: "не выбран"))
-                        Text("Громкость динамика · " + (volume * 100).toInt() + "%")
-                        Slider(value = volume, onValueChange = { volume = it; audio.setVolume(it) })
-                        OutlinedButton(
-                            onClick = { audio.stop(); engine.cancel(); status = "Остановлено" },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Остановить") }
-                        OutlinedButton(
-                            onClick = {
-                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                    status = "Разрешение уже выдано"
-                                } else permission.launch(Manifest.permission.RECORD_AUDIO)
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Разрешить анализ аудио") }
+
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Тактильная дорожка", style = MaterialTheme.typography.titleSmall)
+                                        Text("Примитивы + автоматические импульсы", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Switch(checked = hapticsOn, onCheckedChange = {
+                                        hapticsOn = it
+                                        audio.setHapticsEnabled(it)
+                                    })
+                                }
+                                Text("Интенсивность · ${(strength * 100).toInt()}%")
+                                Slider(value = strength, onValueChange = {
+                                    strength = it
+                                    audio.setIntensity(it)
+                                })
+                                Text("Громкость динамика · ${(volume * 100).toInt()}%")
+                                Slider(value = volume, onValueChange = { volume = it; audio.setVolume(it) })
+                            }
+                        }
+                        Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                        Text(
+                            "Если конкретные примитивы не поддерживаются, X-Haptics использует короткие импульсы вибромотора. Для анализа аудио требуется разрешение RECORD_AUDIO.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     else -> {
                         Text("TEXT → HAPTICS", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
@@ -227,16 +320,12 @@ private fun XHapticsApp() {
                                 }
                             }.take(90)
                             events.forEachIndexed { index, event ->
-                                handler.postDelayed({ view.performHapticFeedback(event) }, index * 75L)
+                                handler.postDelayed({ android.view.View(context).performHapticFeedback(event) }, index * 75L)
                             }
                             status = "Отправлено системных haptic-запросов: ${events.size}"
                         }, modifier = Modifier.fillMaxWidth()) { Text("Преобразовать в haptics") }
-                        Text("Здесь используется только поддерживаемая мотором тактильная отдача.")
                     }
                 }
-                HorizontalDivider()
-                Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
-                Text("POCO F6 · Android 12+ · набор эффектов зависит от прошивки и мотора", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
             }
         }
     }
