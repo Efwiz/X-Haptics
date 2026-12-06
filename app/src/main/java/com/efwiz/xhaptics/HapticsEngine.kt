@@ -160,7 +160,7 @@ class HapticsEngine(context: Context) {
         if (Build.VERSION.SDK_INT < 29 || !available()) return false
         return try {
             // Request the platform fallback when a device does not implement this exact effect.
-            vibrator.vibrate(VibrationEffect.createPredefined(effectId, true))
+            vibrator.vibrate(VibrationEffect.createPredefined(effectId))
             true
         } catch (_: Exception) { false }
     }
