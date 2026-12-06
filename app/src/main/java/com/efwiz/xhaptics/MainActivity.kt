@@ -86,7 +86,7 @@ private fun XHapticsApp() {
         audio.prepare(uri) { message, trackDuration ->
             status = message
             preparing = false
-            prepared = trackDuration > 0
+            prepared = trackDuration > 0 && message.startsWith("Готово:")
             duration = trackDuration
             position = 0
         }
@@ -158,7 +158,7 @@ private fun XHapticsApp() {
                                         enabled = engine.available(),
                                         onClick = {
                                             status = if (supported && engine.playPrimitive(name, strength)) "Выполнено: $name"
-                                            else if (engine.playAudioFrame(.5f, false, strength)) "Выполнено через обычный импульс"
+                                            else if (engine.playAudioEvent(appView, HapticEventTypes.EFFECT_TICK, strength)) "Выполнено через системный тактильный отклик"
                                             else "Вибрация недоступна"
                                         },
                                         modifier = Modifier.weight(1f).height(54.dp)
@@ -172,7 +172,7 @@ private fun XHapticsApp() {
                         Text("Наличие вибромотора: ${if (engine.available()) "обнаружен" else "не обнаружен"}")
                     }
                     1 -> {
-                        Text("MUSIC → HAPTICS", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("AUDIO → HAPTICS · OFFLINE", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Text("Почувствуй ритм трека. Громкость и частотные составляющие управляют рисунком вибрации.", color = MaterialTheme.colorScheme.onSurfaceVariant)
 
                         Card(
@@ -334,6 +334,7 @@ private fun XHapticsApp() {
                             }
                             status = "Текст преобразован в ${events.size} тактильных событий"
                         }, modifier = Modifier.fillMaxWidth()) { Text("Преобразовать в haptics") }
+                        Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
                     }
                 }
             }
