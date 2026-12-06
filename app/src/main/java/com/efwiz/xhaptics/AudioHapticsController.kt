@@ -74,7 +74,7 @@ class AudioHapticsController(
         durationMs = 0
         playbackPositionMs = 0
         cursor = 0
-        statusCallback = { }
+        statusCallback = { message -> onPrepared(message, durationMs) }
 
         onPrepared("Преобразую аудио в тактильную дорожку…", 0)
 
@@ -89,8 +89,6 @@ class AudioHapticsController(
                     durationMs = result.durationMs
                     playbackPositionMs = 0
                     cursor = 0
-                    statusCallback = onPreparedStatusCallback(onPrepared)
-
                     val message = when {
                         frames.isEmpty() -> "Файл разобран, но активных тактильных событий не найдено"
                         else -> "Готово: ${frames.size} тактильных событий · оригинальный звук готов отдельно"
@@ -108,12 +106,6 @@ class AudioHapticsController(
                 }
             }
         }
-    }
-
-    private fun onPreparedStatusCallback(
-        callback: (String, Int) -> Unit
-    ): ((String) -> Unit) = { message ->
-        callback(message, durationMs)
     }
 
     private fun prepareAudioPlayer(uri: Uri, requestId: Int) {
@@ -215,6 +207,9 @@ class AudioHapticsController(
             var rollingEnergy = 0.025f
             var windowIndex = 0
             var lastEventAtMs = -minEventGapMs
+            var lastOnsetAtMs = -1
+            var lastBeatCandidateAtMs = -1
+            var estimatedBeatMs = 0f
             var processingSampleRate = inputSampleRate
             var bassAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 145.0 / processingSampleRate)).toFloat()
             var midAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 1750.0 / processingSampleRate)).toFloat()
@@ -239,7 +234,38 @@ class AudioHapticsController(
                     (bassDelta > maxOf(0.006f, previousBass * 0.24f) && bass > 0.018f)
                 val release = delta < -maxOf(0.009f, previousRms * 0.25f) && previousRms > 0.03f
                 val audible = rms >= maxOf(0.008f, rollingEnergy * 0.38f)
-                val sustainedPulse = audible && windowIndex % 2 == 0 && rms > rollingEnergy * 0.92f
+                val sustainedPulse = audible && !onset && !release &&
+                    rms > rollingEnergy * 0.98f && windowIndex % 3 == 0
+
+                var doubleAttack = false
+                var beatHit = false
+                if (onset) {
+                    val onsetGap = if (lastOnsetAtMs >= 0) timeMs - lastOnsetAtMs else -1
+                    doubleAttack = onsetGap in 90..310
+
+                    if (lastBeatCandidateAtMs < 0) {
+                        lastBeatCandidateAtMs = timeMs
+                    } else {
+                        val beatGap = timeMs - lastBeatCandidateAtMs
+                        if (beatGap in 280..1400) {
+                            if (estimatedBeatMs <= 0f) {
+                                estimatedBeatMs = beatGap.toFloat()
+                                beatHit = true
+                            } else {
+                                val multiple = (beatGap / estimatedBeatMs).toInt().coerceIn(1, 4)
+                                val normalizedGap = beatGap.toFloat() / multiple
+                                if (kotlin.math.abs(normalizedGap - estimatedBeatMs) <= estimatedBeatMs * 0.28f) {
+                                    beatHit = multiple == 1
+                                    estimatedBeatMs = estimatedBeatMs * 0.80f + normalizedGap * 0.20f
+                                }
+                            }
+                            lastBeatCandidateAtMs = timeMs
+                        } else if (beatGap > 1400) {
+                            lastBeatCandidateAtMs = timeMs
+                        }
+                    }
+                    lastOnsetAtMs = timeMs
+                }
 
                 if (audible && (onset || release || sustainedPulse) &&
                     timeMs - lastEventAtMs >= minEventGapMs
@@ -247,11 +273,12 @@ class AudioHapticsController(
                     val event = chooseEvent(
                         onset = onset,
                         release = release,
+                        beatHit = beatHit,
+                        doubleAttack = doubleAttack,
                         bass = bassRatio,
                         mid = midRatio,
                         treble = trebleRatio,
-                        level = rms,
-                        index = windowIndex
+                        level = rms
                     )
                     val relativeImpact = (rms / (rollingEnergy + 0.018f)).coerceIn(0.35f, 1.7f)
                     val frameEnergy = (0.34f + relativeImpact * 0.32f + rms * 0.72f).coerceIn(0.28f, 1f)
@@ -412,39 +439,47 @@ class AudioHapticsController(
     private fun chooseEvent(
         onset: Boolean,
         release: Boolean,
+        beatHit: Boolean,
+        doubleAttack: Boolean,
         bass: Float,
         mid: Float,
         treble: Float,
-        level: Float,
-        index: Int
+        level: Float
     ): Int = when {
-        onset && bass > 0.76f && level > 0.12f -> HapticEventTypes.EFFECT_HEAVY_CLICK
-        onset && bass > 0.56f -> HapticEventTypes.LONG_PRESS
-        onset && treble > 0.72f -> HapticEventTypes.EFFECT_DOUBLE_CLICK
-        onset && treble > 0.56f -> HapticEventTypes.KEYBOARD_PRESS
-        onset && mid > 0.66f -> HapticEventTypes.CONFIRM
-        onset && mid > 0.48f -> HapticEventTypes.CONTEXT_CLICK
-        onset && level > 0.28f -> HapticEventTypes.GESTURE_THRESHOLD_ACTIVATE
-        onset -> HapticEventTypes.GESTURE_START
+        // Beat and transient accents get the strongest, most distinct events.
+        onset && beatHit && bass > 0.38f -> HapticEventTypes.EFFECT_HEAVY_CLICK
+        onset && doubleAttack && treble > 0.38f -> HapticEventTypes.EFFECT_DOUBLE_CLICK
+        onset && bass > 0.76f -> HapticEventTypes.LONG_PRESS
+        onset && bass > 0.54f -> HapticEventTypes.GESTURE_THRESHOLD_ACTIVATE
+        onset && treble > 0.72f -> HapticEventTypes.KEYBOARD_PRESS
+        onset && treble > 0.54f -> HapticEventTypes.EFFECT_TICK
+        onset && mid > 0.72f -> HapticEventTypes.VIRTUAL_KEY
+        onset && mid > 0.52f -> HapticEventTypes.CONFIRM
+        onset && level > 0.27f -> HapticEventTypes.GESTURE_START
+        onset -> HapticEventTypes.CONTEXT_CLICK
 
-        release && bass > 0.58f -> HapticEventTypes.TOGGLE_OFF
-        release && treble > 0.72f -> HapticEventTypes.REJECT
-        release && treble > 0.48f -> HapticEventTypes.KEYBOARD_RELEASE
-        release && mid > 0.52f -> HapticEventTypes.GESTURE_THRESHOLD_DEACTIVATE
+        // Falling envelopes are represented by release/deactivation events.
+        release && treble > 0.74f -> HapticEventTypes.REJECT
+        release && bass > 0.60f -> HapticEventTypes.TOGGLE_OFF
+        release && mid > 0.62f -> HapticEventTypes.GESTURE_THRESHOLD_DEACTIVATE
+        release && mid > 0.36f -> HapticEventTypes.VIRTUAL_KEY_RELEASE
+        release && treble > 0.42f -> HapticEventTypes.KEYBOARD_RELEASE
         release -> HapticEventTypes.GESTURE_END
 
-        bass > 0.82f && index % 3 == 0 -> HapticEventTypes.TOGGLE_ON
-        treble > 0.80f && index % 2 == 0 -> HapticEventTypes.SEGMENT_FREQUENT_TICK
-        treble > 0.66f -> HapticEventTypes.CLOCK_TICK
-        mid > 0.72f && index % 2 == 0 -> HapticEventTypes.VIRTUAL_KEY
-        mid > 0.60f -> HapticEventTypes.SEGMENT_TICK
-        level > 0.34f && index % 3 == 0 -> HapticEventTypes.DRAG_START
-        level > 0.25f && index % 2 == 0 -> HapticEventTypes.TEXT_HANDLE_MOVE
-        bass > 0.48f -> HapticEventTypes.EFFECT_HEAVY_CLICK
-        mid > 0.34f -> HapticEventTypes.EFFECT_CLICK
-        treble > 0.28f -> HapticEventTypes.EFFECT_TICK
-        index % 4 == 0 -> HapticEventTypes.VIRTUAL_KEY_RELEASE
-        else -> HapticEventTypes.TOGGLE_ON
+        // Sustained frequency bands choose different texture families.
+        bass > 0.86f && level > 0.20f -> HapticEventTypes.TOGGLE_ON
+        bass > 0.70f -> HapticEventTypes.LONG_PRESS
+        bass > 0.46f && level > 0.18f -> HapticEventTypes.DRAG_START
+        treble > 0.82f -> HapticEventTypes.SEGMENT_FREQUENT_TICK
+        treble > 0.64f -> HapticEventTypes.CLOCK_TICK
+        treble > 0.38f && level < 0.10f -> HapticEventTypes.TEXT_HANDLE_MOVE
+        treble > 0.28f -> HapticEventTypes.SEGMENT_TICK
+        mid > 0.74f -> HapticEventTypes.CONTEXT_CLICK
+        mid > 0.60f -> HapticEventTypes.EFFECT_CLICK
+        mid > 0.42f -> HapticEventTypes.GESTURE_THRESHOLD_ACTIVATE
+        level > 0.38f -> HapticEventTypes.DRAG_START
+        level > 0.22f -> HapticEventTypes.VIRTUAL_KEY
+        else -> HapticEventTypes.EFFECT_TICK
     }
 
     fun play(view: View, onStatus: (String) -> Unit) {
@@ -565,6 +600,11 @@ class AudioHapticsController(
     }
 
     fun stop() {
+        if (frames.isEmpty() && sourceUri != null) {
+            // Invalidate a decode currently running in the worker thread.
+            generation++
+            statusCallback?.invoke("Преобразование отменено")
+        }
         stopPlayback(resetPosition = true)
     }
 
@@ -607,6 +647,7 @@ class AudioHapticsController(
         generation++
         stopPlayback(resetPosition = true)
         releaseMediaPlayer()
+        sourceUri = null
         frames = emptyList()
         decoderExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)

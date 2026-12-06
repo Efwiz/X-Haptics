@@ -268,12 +268,18 @@ private fun XHapticsApp() {
                                         Spacer(Modifier.width(8.dp))
                                         Text("Открыть трек")
                                     }
-                                    OutlinedButton(onClick = {
-                                        audio.stop()
-                                        playing = false
-                                        position = 0
-                                        status = "Тактильное воспроизведение остановлено"
-                                    }, modifier = Modifier.weight(1f)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            audio.stop()
+                                            playing = false
+                                            preparing = false
+                                            prepared = duration > 0
+                                            position = 0
+                                            status = "Тактильное воспроизведение остановлено"
+                                        },
+                                        enabled = !preparing,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
                                         Icon(Icons.Filled.Stop, null)
                                         Spacer(Modifier.width(8.dp))
                                         Text("Стоп")
