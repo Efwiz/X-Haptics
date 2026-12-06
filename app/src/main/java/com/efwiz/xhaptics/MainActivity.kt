@@ -6,7 +6,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
-import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -62,7 +61,8 @@ private fun XHapticsApp() {
     val engine = remember { HapticsEngine(context) }
     val audio = remember { AudioHapticsController(context, engine) }
     var tab by remember { mutableIntStateOf(1) }
-    var strength by remember { mutableFloatStateOf(.75f) }
+    var strength by remember { mutableFloatStateOf(.82f) }
+    var audioVolume by remember { mutableFloatStateOf(0f) }
     var status by remember { mutableStateOf("Выбери трек и включи тактильный анализ") }
     var phrase by remember { mutableStateOf("Привет! Это X-Haptics.") }
     var selectedAudio by remember { mutableStateOf("Трек не выбран") }
@@ -287,24 +287,43 @@ private fun XHapticsApp() {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text("Тактильная дорожка", style = MaterialTheme.typography.titleSmall)
-                                        Text("23 системных отклика и predefined-эффекта · без звука", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text("23 типа событий · системные эффекты и настраиваемые паттерны", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     Switch(checked = hapticsOn, onCheckedChange = {
                                         hapticsOn = it
                                         audio.setHapticsEnabled(it)
                                     })
                                 }
-                                Text("Интенсивность · ${(strength * 100).toInt()}%")
-                                Slider(value = strength, onValueChange = {
-                                    strength = it
-                                    audio.setIntensity(it)
-                                })
-                                Text("Скорость событий зависит от ритма трека · частота до 11 кадров/с")
+                                Text("Жёсткость вибрации · ${(strength * 100).toInt()}%")
+                                Slider(
+                                    value = strength,
+                                    onValueChange = {
+                                        strength = it
+                                        audio.setIntensity(it)
+                                    },
+                                    valueRange = 0.08f..1f
+                                )
+                                Text("Громкость песни · ${(audioVolume * 100).toInt()}%")
+                                Slider(
+                                    value = audioVolume,
+                                    onValueChange = {
+                                        audioVolume = it
+                                        audio.setAudioVolume(it)
+                                    },
+                                    valueRange = 0f..1f
+                                )
+                                Text(
+                                    if (audioVolume == 0f) "Оригинальный звук выключен — воспроизводится только вибрация."
+                                    else "Оригинальная песня включена отдельно от тактильной дорожки.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text("Анализ: бас · середина · высокие частоты · атаки и затухания")
                             }
                         }
                         Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
                         Text(
-                            "Файл сначала декодируется в PCM и преобразуется в последовательность системных haptic-событий. При воспроизведении музыка не включается; ощущение зависит от поддержки эффектов прошивкой и мотором.",
+                            "Файл сначала декодируется в PCM. Анализируются бас, середина, высокие частоты, атаки и затухания; затем строится временная тактильная дорожка. Звук оригинала по умолчанию выключен и регулируется отдельно.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -318,18 +337,19 @@ private fun XHapticsApp() {
                         )
                         Button(onClick = {
                             handler.removeCallbacksAndMessages(null)
-                            val events = phrase.lowercase().map { ch ->
+                            val events = phrase.lowercase().take(90).map { ch ->
                                 when (ch) {
-                                    'п','б','т','д','к','г','p','b','t','d','k','g' -> HapticFeedbackConstants.LONG_PRESS
-                                    'р','ж','ш','щ','с','з','r','s','z','f','h' -> HapticFeedbackConstants.CONTEXT_CLICK
-                                    'а','о','у','э','ы','я','ё','и','е','ю','a','e','i','o','u' -> HapticFeedbackConstants.KEYBOARD_PRESS
-                                    else -> HapticFeedbackConstants.CLOCK_TICK
+                                    'п','б','т','д','к','г','p','b','t','d','k','g' -> HapticEventTypes.EFFECT_HEAVY_CLICK
+                                    'р','ж','ш','щ','с','з','r','s','z','f','h' -> HapticEventTypes.CONTEXT_CLICK
+                                    'а','о','у','э','ы','я','ё','и','е','ю','a','e','i','o','u' -> HapticEventTypes.KEYBOARD_PRESS
+                                    '!' , '?', '.', ',' -> HapticEventTypes.EFFECT_DOUBLE_CLICK
+                                    ' ' -> HapticEventTypes.GESTURE_END
+                                    else -> HapticEventTypes.CLOCK_TICK
                                 }
-                            }.take(90)
+                            }
                             events.forEachIndexed { index, event ->
                                 handler.postDelayed({
-                                    val performed = appView.performHapticFeedback(event)
-                                    if (!performed) engine.playTextFallback(strength)
+                                    engine.playAudioEvent(appView, event, strength)
                                 }, index * 90L)
                             }
                             status = "Текст преобразован в ${events.size} тактильных событий"

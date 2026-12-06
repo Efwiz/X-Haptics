@@ -8,11 +8,7 @@ import android.os.VibratorManager
 import android.view.HapticFeedbackConstants
 import android.view.View
 
-/**
- * Event IDs used by the offline audio-to-haptics timeline.
- * The first 19 map to Android HapticFeedbackConstants; the last four to
- * Android's predefined vibrator effects.
- */
+/** Stable internal IDs for the 19 system feedback events and four predefined effects. */
 object HapticEventTypes {
     const val CONFIRM = 0
     const val REJECT = 1
@@ -38,6 +34,12 @@ object HapticEventTypes {
     const val EFFECT_TICK = 21
     const val EFFECT_HEAVY_CLICK = 22
 }
+
+private data class HapticPattern(
+    val timings: LongArray,
+    val amplitudes: IntArray,
+    val primitives: IntArray
+)
 
 class HapticsEngine(context: Context) {
     private val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= 31) {
@@ -72,33 +74,46 @@ class HapticsEngine(context: Context) {
         return try {
             vibrator.vibrate(
                 VibrationEffect.startComposition()
-                    .addPrimitive(id, strength.coerceIn(0.1f, 1f))
+                    .addPrimitive(id, strength.coerceIn(0.08f, 1f))
                     .compose()
             )
             true
         } catch (_: Exception) { false }
     }
 
-    /** Dispatch a single event from the precomputed music timeline. */
+    /**
+     * At full strength use the phone's native Android haptic event.
+     * At adjustable strengths use a distinct amplitude-scaled pattern/primitive,
+     * because performHapticFeedback itself does not expose an intensity parameter.
+     */
     fun playAudioEvent(view: View, eventType: Int, intensity: Float = 1f): Boolean {
         if (!available()) return false
+        val safeIntensity = intensity.coerceIn(0.08f, 1f)
 
-        if (eventType >= HapticEventTypes.EFFECT_CLICK) {
-            val effect = when (eventType) {
-                HapticEventTypes.EFFECT_CLICK -> VibrationEffect.EFFECT_CLICK
-                HapticEventTypes.EFFECT_DOUBLE_CLICK -> VibrationEffect.EFFECT_DOUBLE_CLICK
-                HapticEventTypes.EFFECT_TICK -> VibrationEffect.EFFECT_TICK
-                HapticEventTypes.EFFECT_HEAVY_CLICK -> VibrationEffect.EFFECT_HEAVY_CLICK
-                else -> VibrationEffect.EFFECT_TICK
+        if (safeIntensity >= 0.98f) {
+            if (eventType >= HapticEventTypes.EFFECT_CLICK) {
+                val effect = predefinedEffect(eventType)
+                if (effect != null && isPredefinedEffectSupported(effect)) {
+                    try {
+                        vibrator.vibrate(VibrationEffect.createPredefined(effect))
+                        return true
+                    } catch (_: Exception) { }
+                }
+            } else {
+                val constant = feedbackConstant(eventType)
+                val performed = try { view.performHapticFeedback(constant) } catch (_: Exception) { false }
+                if (performed) return true
             }
-            if (playPredefinedEffect(effect)) return true
-            return playFallback(eventType, intensity)
         }
+        return playPattern(eventType, safeIntensity)
+    }
 
-        val constant = feedbackConstant(eventType)
-        val performed = try { view.performHapticFeedback(constant) } catch (_: Exception) { false }
-        if (performed) return true
-        return playFallback(eventType, intensity)
+    private fun predefinedEffect(type: Int): Int? = when (type) {
+        HapticEventTypes.EFFECT_CLICK -> VibrationEffect.EFFECT_CLICK
+        HapticEventTypes.EFFECT_DOUBLE_CLICK -> VibrationEffect.EFFECT_DOUBLE_CLICK
+        HapticEventTypes.EFFECT_TICK -> VibrationEffect.EFFECT_TICK
+        HapticEventTypes.EFFECT_HEAVY_CLICK -> VibrationEffect.EFFECT_HEAVY_CLICK
+        else -> null
     }
 
     private fun feedbackConstant(type: Int): Int = when (type) {
@@ -131,20 +146,56 @@ class HapticsEngine(context: Context) {
         else -> HapticFeedbackConstants.CLOCK_TICK
     }
 
-    private fun playFallback(type: Int, intensity: Float): Boolean {
-        val primitive = when (type) {
-            HapticEventTypes.EFFECT_HEAVY_CLICK, HapticEventTypes.LONG_PRESS,
-            HapticEventTypes.GESTURE_START, HapticEventTypes.DRAG_START -> "THUD"
-            HapticEventTypes.EFFECT_DOUBLE_CLICK, HapticEventTypes.CONFIRM,
-            HapticEventTypes.VIRTUAL_KEY, HapticEventTypes.KEYBOARD_PRESS -> "CLICK"
-            HapticEventTypes.CLOCK_TICK, HapticEventTypes.SEGMENT_TICK,
-            HapticEventTypes.SEGMENT_FREQUENT_TICK, HapticEventTypes.TEXT_HANDLE_MOVE -> "TICK"
-            else -> "LOW_TICK"
+    private fun patternFor(type: Int): HapticPattern {
+        // Timings include silent gaps, so a pattern remains distinctive even without primitive support.
+        return when (type) {
+            HapticEventTypes.CONFIRM -> HapticPattern(longArrayOf(0, 34), intArrayOf(0, 190), intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK))
+            HapticEventTypes.REJECT -> HapticPattern(longArrayOf(0, 24, 28, 48), intArrayOf(0, 210, 0, 145), intArrayOf(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL, VibrationEffect.Composition.PRIMITIVE_THUD))
+            HapticEventTypes.TOGGLE_ON -> HapticPattern(longArrayOf(0, 26, 22, 38), intArrayOf(0, 120, 0, 205), intArrayOf(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE))
+            HapticEventTypes.TOGGLE_OFF -> HapticPattern(longArrayOf(0, 40, 24, 22), intArrayOf(0, 205, 0, 115), intArrayOf(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL))
+            HapticEventTypes.LONG_PRESS -> HapticPattern(longArrayOf(0, 68), intArrayOf(0, 235), intArrayOf(VibrationEffect.Composition.PRIMITIVE_THUD))
+            HapticEventTypes.KEYBOARD_PRESS -> HapticPattern(longArrayOf(0, 20), intArrayOf(0, 150), intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK))
+            HapticEventTypes.KEYBOARD_RELEASE -> HapticPattern(longArrayOf(0, 15), intArrayOf(0, 100), intArrayOf(VibrationEffect.Composition.PRIMITIVE_LOW_TICK))
+            HapticEventTypes.CLOCK_TICK -> HapticPattern(longArrayOf(0, 13), intArrayOf(0, 115), intArrayOf(VibrationEffect.Composition.PRIMITIVE_TICK))
+            HapticEventTypes.CONTEXT_CLICK -> HapticPattern(longArrayOf(0, 21, 22, 17), intArrayOf(0, 165, 0, 110), intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK, VibrationEffect.Composition.PRIMITIVE_TICK))
+            HapticEventTypes.GESTURE_START -> HapticPattern(longArrayOf(0, 25, 16, 36), intArrayOf(0, 125, 0, 185), intArrayOf(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, VibrationEffect.Composition.PRIMITIVE_CLICK))
+            HapticEventTypes.GESTURE_END -> HapticPattern(longArrayOf(0, 34, 20, 20), intArrayOf(0, 175, 0, 105), intArrayOf(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL, VibrationEffect.Composition.PRIMITIVE_TICK))
+            HapticEventTypes.GESTURE_THRESHOLD_ACTIVATE -> HapticPattern(longArrayOf(0, 18, 18, 42), intArrayOf(0, 95, 0, 215), intArrayOf(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE))
+            HapticEventTypes.GESTURE_THRESHOLD_DEACTIVATE -> HapticPattern(longArrayOf(0, 42, 18, 18), intArrayOf(0, 215, 0, 95), intArrayOf(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL))
+            HapticEventTypes.TEXT_HANDLE_MOVE -> HapticPattern(longArrayOf(0, 12), intArrayOf(0, 80), intArrayOf(VibrationEffect.Composition.PRIMITIVE_LOW_TICK))
+            HapticEventTypes.VIRTUAL_KEY -> HapticPattern(longArrayOf(0, 24), intArrayOf(0, 175), intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK))
+            HapticEventTypes.VIRTUAL_KEY_RELEASE -> HapticPattern(longArrayOf(0, 10), intArrayOf(0, 85), intArrayOf(VibrationEffect.Composition.PRIMITIVE_LOW_TICK))
+            HapticEventTypes.DRAG_START -> HapticPattern(longArrayOf(0, 52, 18, 22), intArrayOf(0, 185, 0, 120), intArrayOf(VibrationEffect.Composition.PRIMITIVE_THUD, VibrationEffect.Composition.PRIMITIVE_QUICK_RISE))
+            HapticEventTypes.SEGMENT_TICK -> HapticPattern(longArrayOf(0, 16), intArrayOf(0, 125), intArrayOf(VibrationEffect.Composition.PRIMITIVE_TICK))
+            HapticEventTypes.SEGMENT_FREQUENT_TICK -> HapticPattern(longArrayOf(0, 11, 12, 11), intArrayOf(0, 120, 0, 120), intArrayOf(VibrationEffect.Composition.PRIMITIVE_TICK, VibrationEffect.Composition.PRIMITIVE_TICK))
+            HapticEventTypes.EFFECT_CLICK -> HapticPattern(longArrayOf(0, 28), intArrayOf(0, 180), intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK))
+            HapticEventTypes.EFFECT_DOUBLE_CLICK -> HapticPattern(longArrayOf(0, 19, 24, 19), intArrayOf(0, 190, 0, 190), intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK, VibrationEffect.Composition.PRIMITIVE_CLICK))
+            HapticEventTypes.EFFECT_TICK -> HapticPattern(longArrayOf(0, 12), intArrayOf(0, 95), intArrayOf(VibrationEffect.Composition.PRIMITIVE_TICK))
+            HapticEventTypes.EFFECT_HEAVY_CLICK -> HapticPattern(longArrayOf(0, 72), intArrayOf(0, 245), intArrayOf(VibrationEffect.Composition.PRIMITIVE_THUD))
+            else -> HapticPattern(longArrayOf(0, 24), intArrayOf(0, 140), intArrayOf(VibrationEffect.Composition.PRIMITIVE_CLICK))
         }
-        if (playPrimitive(primitive, intensity.coerceIn(0.12f, 1f))) return true
+    }
+
+    private fun playPattern(type: Int, intensity: Float): Boolean {
+        val pattern = patternFor(type)
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                if (vibrator.areAllPrimitivesSupported(*pattern.primitives)) {
+                    val composition = VibrationEffect.startComposition()
+                    pattern.primitives.forEach { id ->
+                        composition.addPrimitive(id, intensity.coerceIn(0.08f, 1f))
+                    }
+                    vibrator.vibrate(composition.compose())
+                    return true
+                }
+            } catch (_: Exception) { }
+        }
+
         return try {
-            val amplitude = (150f * intensity.coerceIn(0.15f, 1f)).toInt().coerceIn(30, 255)
-            vibrator.vibrate(VibrationEffect.createOneShot(38, amplitude))
+            val amplitudes = pattern.amplitudes.map { amplitude ->
+                if (amplitude == 0) 0 else (amplitude * intensity).toInt().coerceIn(1, 255)
+            }.toIntArray()
+            vibrator.vibrate(VibrationEffect.createWaveform(pattern.timings, amplitudes, -1))
             true
         } catch (_: Exception) { false }
     }
@@ -156,20 +207,10 @@ class HapticsEngine(context: Context) {
         } catch (_: Exception) { false }
     }
 
-    fun playPredefinedEffect(effectId: Int): Boolean {
-        if (Build.VERSION.SDK_INT < 29 || !available()) return false
-        return try {
-            // Request the platform fallback when a device does not implement this exact effect.
-            vibrator.vibrate(VibrationEffect.createPredefined(effectId))
-            true
-        } catch (_: Exception) { false }
-    }
-
-    /** Short fallback for text events when the system has disabled view haptics. */
     fun playTextFallback(intensity: Float = .65f): Boolean =
-        playFallback(HapticEventTypes.KEYBOARD_PRESS, intensity)
+        playPattern(HapticEventTypes.KEYBOARD_PRESS, intensity.coerceIn(0.08f, 1f))
 
     fun cancel() {
-        try { vibrator.cancel() } catch (_: Exception) {}
+        try { vibrator.cancel() } catch (_: Exception) { }
     }
 }
